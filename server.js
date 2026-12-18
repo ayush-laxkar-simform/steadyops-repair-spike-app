@@ -16,6 +16,7 @@
 //   cpu_spike     - a background loop pins one CPU core, like a runaway request handler.
 //   crash_loop    - the process exits immediately after boot, like a broken deploy.
 //   service_down  - the server never starts listening, like a hung/dead service.
+//   code_bug      - a real bug in applyDiscount() throws on orders with no discount code.
 //   (unset/none)  - behaves normally.
 
 "use strict";
@@ -81,6 +82,14 @@ if (SPIKE_FAULT === "cpu_spike") {
   });
 }
 
+// BUG (SPIKE_FAULT=code_bug): discount.code is read without checking it exists first. An order
+// with no discount code throws "Cannot read properties of undefined (reading 'toUpperCase')"
+// instead of treating "no discount" as valid input.
+function applyDiscount(order) {
+  const code = order.discount.code.toUpperCase();
+  return code === "SAVE10" ? Math.round(order.amount_cents * 0.9) : order.amount_cents;
+}
+
 const server = http.createServer((req, res) => {
   httpLogger(req, res);
   if (req.url === "/healthz") {
@@ -96,7 +105,19 @@ const server = http.createServer((req, res) => {
       return;
     }
     const orderId = crypto.randomUUID();
-    req.log.info({ event: "checkout_completed", order_id: orderId, amount_cents: 2599 }, "checkout completed");
+    let amount = 2599;
+    if (SPIKE_FAULT === "code_bug") {
+      try {
+        amount = applyDiscount({ amount_cents: amount, discount: req.headers["x-discount"] ? { code: req.headers["x-discount"] } : undefined });
+      } catch (err) {
+        req.log.error({ event: "checkout_failed", reason: "unhandled_exception", err: err.message, stack: err.stack }, "checkout failed: unhandled exception in applyDiscount");
+        if (appInsights) appInsights.defaultClient.trackException({ exception: err });
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "internal error" }));
+        return;
+      }
+    }
+    req.log.info({ event: "checkout_completed", order_id: orderId, amount_cents: amount }, "checkout completed");
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ order_id: orderId, status: "completed" }));
     return;

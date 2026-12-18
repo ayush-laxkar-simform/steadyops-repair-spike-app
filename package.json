@@ -1,0 +1,12 @@
+{
+  "name": "steadyops-repair-spike-checkout",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": { "start": "node server.js" },
+  "dependencies": {
+    "applicationinsights": "2.9.6",
+    "pino": "9.5.0",
+    "pino-http": "10.3.0"
+  }
+}

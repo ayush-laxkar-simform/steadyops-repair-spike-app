@@ -1,23 +1,20 @@
 // SteadyOps repair-spike demo app: a tiny "checkout" service, deployed identically to a VM
-// (docker run), an App Service (zip deploy) and a Container App, so the same fault-and-repair
-// test can be run against all three compute types.
+// (docker run), an App Service (zip deploy) and a Container App.
 //
-// Structured logging (set up by hand, no third-party installer):
-//  - pino, JSON lines to stdout (captured by Docker/App Service log stream/journald alike).
-//  - LOG_LEVEL env var controls verbosity (default "info").
-//  - pino-http gives every request a correlation id (x-request-id, generated if absent) and
-//    logs method/path/status/duration automatically.
-//  - `redact` strips authorization headers and any "password"/"token" field from logs.
-//  - Business events (checkout started/completed/failed) are logged as structured fields, not
-//    string concatenation, so they can be queried.
+// This version carries three realistic latent bugs, always present (no env-var toggle), each
+// surfaced only by real traffic patterns rather than by an Azure control-plane change, so an
+// investigator cannot simply attribute the incident to "someone's recent admin change":
+//   GET  /report        - a memory leak: retains every response body forever. Heavy repeated
+//                          use grows memory until the platform OOM-kills the process.
+//   GET  /pay            - simulates a slow downstream payment gateway with only 2 concurrent
+//                          slots and no timeout/circuit breaker. Moderate concurrent load queues
+//                          requests until they time out (classic pool exhaustion).
+//   POST /bulk-checkout  - processes `count` items with a synchronous (blocking) per-item hash,
+//                          no batching or yielding. A large `count` blocks the event loop, so
+//                          every other request (incl. /healthz) stalls during it.
 //
-// Fault toggle: SPIKE_FAULT selects a failure mode for the repair-agent test matrix.
-//   bad_config    - /checkout always answers 500 (a bad "config" value), like a real bad setting.
-//   cpu_spike     - a background loop pins one CPU core, like a runaway request handler.
-//   crash_loop    - the process exits immediately after boot, like a broken deploy.
-//   service_down  - the server never starts listening, like a hung/dead service.
-//   code_bug      - a real bug in applyDiscount() throws on orders with no discount code.
-//   (unset/none)  - behaves normally.
+// Structured logging (set up by hand, no third-party installer): pino, JSON lines to stdout,
+// correlation id per request, redacted auth/secret fields, structured business events.
 
 "use strict";
 
@@ -71,59 +68,117 @@ const httpLogger = pinoHttp({
   customErrorMessage: (req, res, err) => `${req.method} ${req.url} -> ${res.statusCode} (${err.message})`,
 });
 
-if (SPIKE_FAULT === "cpu_spike") {
-  logger.warn({ fault: "cpu_spike" }, "starting a background busy-loop to simulate runaway CPU");
-  setImmediate(function spin() {
-    const until = Date.now() + 5;
-    while (Date.now() < until) {
-      /* burn */
+// --- BUG 1: unbounded in-memory retention (a real memory leak). -------------------------------
+const _retained = [];
+
+// --- BUG 2: a "payment gateway" call with a tiny concurrency ceiling and no timeout or
+// circuit breaker. A burst of real concurrent traffic queues and times out. -------------------
+const PAY_MAX_CONCURRENT = 2;
+const PAY_LATENCY_MS = 3000;
+const PAY_QUEUE_TIMEOUT_MS = 2000;
+let payInFlight = 0;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function callPaymentGateway() {
+  const waitStarted = Date.now();
+  while (payInFlight >= PAY_MAX_CONCURRENT) {
+    if (Date.now() - waitStarted > PAY_QUEUE_TIMEOUT_MS) {
+      throw new Error("payment gateway queue timeout: no free slot");
     }
-    setImmediate(spin);
+    await sleep(50);
+  }
+  payInFlight += 1;
+  try {
+    await sleep(PAY_LATENCY_MS);
+  } finally {
+    payInFlight -= 1;
+  }
+}
+
+// --- BUG 3: a synchronous, non-yielding per-item hash. Blocks the Node event loop for the
+// whole process while it runs, so unrelated requests (incl. /healthz) stall too. --------------
+function blockingHash(count) {
+  let digest = "";
+  for (let i = 0; i < count; i += 1) {
+    digest = crypto.createHash("sha256").update(digest + i).digest("hex");
+  }
+  return digest;
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    req.on("data", (chunk) => {
+      data += chunk;
+    });
+    req.on("end", () => resolve(data));
+    req.on("error", reject);
   });
 }
 
-// BUG (SPIKE_FAULT=code_bug): discount.code is read without checking it exists first. An order
-// with no discount code throws "Cannot read properties of undefined (reading 'toUpperCase')"
-// instead of treating "no discount" as valid input.
-function applyDiscount(order) {
-  const code = order.discount.code.toUpperCase();
-  return code === "SAVE10" ? Math.round(order.amount_cents * 0.9) : order.amount_cents;
-}
-
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   httpLogger(req, res);
-  if (req.url === "/healthz") {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ status: "ok" }));
-    return;
-  }
-  if (req.url === "/checkout" && req.method === "POST") {
-    if (SPIKE_FAULT === "bad_config") {
-      req.log.error({ event: "checkout_failed", reason: "config_missing", field: "PAYMENT_GATEWAY_URL" }, "checkout failed: payment gateway not configured");
-      res.writeHead(500, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "payment gateway not configured" }));
+  try {
+    if (req.url === "/healthz") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ok" }));
       return;
     }
-    const orderId = crypto.randomUUID();
-    let amount = 2599;
-    if (SPIKE_FAULT === "code_bug") {
-      try {
-        amount = applyDiscount({ amount_cents: amount, discount: req.headers["x-discount"] ? { code: req.headers["x-discount"] } : undefined });
-      } catch (err) {
-        req.log.error({ event: "checkout_failed", reason: "unhandled_exception", err: err.message, stack: err.stack }, "checkout failed: unhandled exception in applyDiscount");
-        if (appInsights) appInsights.defaultClient.trackException({ exception: err });
-        res.writeHead(500, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "internal error" }));
-        return;
-      }
+    if (req.url === "/report" && req.method === "GET") {
+      const payload = crypto.randomBytes(1024 * 1024).toString("base64"); // ~1.3MB retained
+      _retained.push(payload);
+      req.log.info({ event: "report_generated", retained_entries: _retained.length }, "report generated");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ retained_entries: _retained.length }));
+      return;
     }
-    req.log.info({ event: "checkout_completed", order_id: orderId, amount_cents: amount }, "checkout completed");
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ order_id: orderId, status: "completed" }));
-    return;
+    if (req.url === "/pay" && req.method === "GET") {
+      try {
+        await callPaymentGateway();
+        req.log.info({ event: "payment_ok" }, "payment gateway call succeeded");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "approved" }));
+      } catch (err) {
+        req.log.error({ event: "payment_failed", reason: err.message }, "payment gateway call failed");
+        if (appInsights) appInsights.defaultClient.trackException({ exception: err });
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "payment gateway unavailable" }));
+      }
+      return;
+    }
+    if (req.url === "/bulk-checkout" && req.method === "POST") {
+      const raw = await readBody(req);
+      let count = 100;
+      try {
+        count = Math.max(1, Math.min(20000000, Number(JSON.parse(raw || "{}").count) || 100));
+      } catch {
+        /* keep default */
+      }
+      const startedMs = Date.now();
+      const digest = blockingHash(count);
+      const durationMs = Date.now() - startedMs;
+      req.log.info({ event: "bulk_checkout_completed", count, duration_ms: durationMs }, "bulk checkout processed");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ count, duration_ms: durationMs, digest: digest.slice(0, 12) }));
+      return;
+    }
+    if (req.url === "/checkout" && req.method === "POST") {
+      const orderId = crypto.randomUUID();
+      req.log.info({ event: "checkout_completed", order_id: orderId, amount_cents: 2599 }, "checkout completed");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ order_id: orderId, status: "completed" }));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "not found" }));
+  } catch (err) {
+    req.log.error({ event: "unhandled_exception", err: err.message, stack: err.stack }, "unhandled exception");
+    if (appInsights) appInsights.defaultClient.trackException({ exception: err });
+    if (!res.headersSent) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "internal error" }));
+    }
   }
-  res.writeHead(404, { "content-type": "application/json" });
-  res.end(JSON.stringify({ error: "not found" }));
 });
 
 if (SPIKE_FAULT !== "service_down") {
